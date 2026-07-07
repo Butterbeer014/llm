@@ -82,20 +82,92 @@ logits:    [B, 1, vocab_size]
 - 第 `t` 个 token 选出来之前，未来上下文并不存在。
 - 所以自回归生成天然是循环：forward 一次，选一个 token。
 
-### 3.3 KV cache：用显存换时间
+### 3.3 Q/K/V：attention 里的三个角色
 
-在 attention 里，每个 token 会产生 `Q/K/V`。生成新 token 时：
+在 self-attention 里，同一个 token 的 hidden state 会被三个不同线性层投影成 `Q/K/V`：
+
+```text
+hidden_states
+-> q_proj -> Q
+-> k_proj -> K
+-> v_proj -> V
+```
+
+可以用“检索系统”来理解：
+
+```text
+Q = Query，查询词：当前 token 想问“我应该关注谁？”
+K = Key，索引标签：每个 token 对外展示“你可以用我来匹配。”
+V = Value，实际内容：如果被关注，真正被聚合的信息。
+```
+
+attention 的核心流程是：
+
+```text
+scores  = Q @ K^T / sqrt(head_dim)
+weights = softmax(scores)
+context = weights @ V
+```
+
+对应形状：
+
+```text
+Q:       [B, heads, q_len, head_dim]
+K:       [B, heads, k_len, head_dim]
+V:       [B, heads, k_len, head_dim]
+scores:  [B, heads, q_len, k_len]
+weights: [B, heads, q_len, k_len]
+context: [B, heads, q_len, head_dim]
+```
+
+直觉上：`Q` 和所有 `K` 算相似度，得到当前 token 对历史 token 的注意力权重；再用这些权重对 `V` 加权求和，得到融合了上下文信息的新表示。
+
+### 3.4 KV cache：用显存换时间
+
+生成新 token 时：
 
 - 新 token 的 `Q/K/V` 必须现算。
 - 历史 token 的 `K/V` 不需要重算，可以从 cache 读取。
 - 新 token 会把自己的 `K/V` 追加进 cache，供后续 token 使用。
 
+为什么只缓存 `K/V`，不缓存 `Q`？
+
+```text
+Q 表示“当前 token 要去查谁”，每一步都会有新的当前 token，所以 Q 每步都不同。
+K/V 表示“历史 token 可被匹配的索引和实际内容”，历史 token 一旦算过，后续不会变化。
+```
+
 这就是 KV cache 的本质：
 
 ```text
-不缓存：每生成一个 token，都重复计算整段历史的 K/V。
-使用 cache：历史 K/V 只算一次，后续反复读取。
+不缓存：每生成一个 token，都重复计算 prompt + 已生成 token 的历史 K/V。
+使用 cache：历史 K/V 只算一次，后续每步读取 cache，只为当前 token 新算 Q/K/V。
 ```
+
+prefill 和 decode 中 cache 的变化：
+
+```text
+[prefill]
+prompt = [t0, t1, t2, t3]
+一次性计算 K0,V0 ... K3,V3
+cache_len = 4
+cache = {K: [K0,K1,K2,K3], V: [V0,V1,V2,V3]}
+
+[decode step 1]
+输入上一步采样出的 t4
+现算 Q4,K4,V4
+K = [K0,K1,K2,K3,K4]
+V = [V0,V1,V2,V3,V4]
+Q4 attend 到完整 K/V
+cache_len = 5
+
+[decode step 2]
+输入 t5
+现算 Q5,K5,V5
+cache_len = 6
+```
+
+注意：有了 KV cache，不代表不做 attention。attention 仍然发生，只是 `K/V` 来自 cache，而不是每步重算整段历史。
 
 KV cache 的代价是显存。简化估算：
 
