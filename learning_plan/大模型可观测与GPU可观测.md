@@ -12,6 +12,58 @@
 
 本文每个重要知识点都按 **结论 → 原理 → 意义/怎么用** 三段式展开，术语首次出现给中英文对照。
 
+## 0.1 按你的背景怎么读这份文档（补充）
+
+你已经做过 msight system 的专家系统，对标 Nsight Systems 的 expert system。这意味着你不是从“指标小白”开始，而是已经接触过性能工具最核心的工作方式：把 timeline、kernel、memcpy、CPU/GPU 空洞、通信等待、设备指标这些低层现象，解释成用户能理解的诊断结论。
+
+现在要补的是 LLM 场景的语义层。也就是说，看到一个 trace 现象时，不只是判断“GPU 空了”或“某个 kernel memory-bound”，还要能继续回答：
+
+```text
+这个现象发生在训练 step 的哪一段？
+这个现象发生在推理请求的哪一个状态？
+这个指标异常会影响 loss、tokens/s、TTFT、TPOT、queue time 还是 p99？
+这个瓶颈是算力、带宽、显存、通信、CPU 调度、数据输入还是 KV 容量？
+这个结论还需要哪些证据交叉验证，避免误报？
+```
+
+建议用三条主线读本文：
+
+```text
+主线一：硬件因果链
+  SM / Tensor Core / HBM / PCIe / NVLink
+  → roofline
+  → compute-bound / memory-bound
+  → kernel 级优化判断
+
+主线二：训练因果链
+  data loading
+  → forward
+  → backward
+  → communication
+  → optimizer
+  → step time / MFU / OOM / straggler
+
+主线三：推理因果链
+  request queue
+  → admission / KV block
+  → prefill
+  → decode
+  → streaming output
+  → TTFT / TPOT / KV usage / p99
+```
+
+你的学习目标不是“记住所有指标”，而是把指标变成专家系统规则。每条规则都应该能落到下面这个模板：
+
+```text
+触发条件：哪个指标在什么窗口内异常？
+归因阶段：queue / prefill / decode / forward / backward / communication / optimizer？
+资源类型：compute / HBM / memory capacity / network / CPU / storage？
+验证指标：还要看哪些指标确认，不被单指标误导？
+建议动作：限流、调度、batch、KV、kernel、通信、数据管线还是硬件排查？
+```
+
+如果只记一个原则：**可观测不是看见指标，而是建立指标之间的因果约束**。一个优秀的专家系统，不应该只说“GPU 利用率低”，而应该说“GPU 利用率低发生在 decode step 之间，CPU scheduler 线程忙且 kernel launch gap 增大，因此更像 CPU 调度/launch 瓶颈，而不是 GPU 算力不足”。
+
 ## 1. 可观测的分层心智模型
 
 **结论**：可观测性不是一堆并列的指标，而是一个**从用户体验到硅片**的分层栈。排障必须**自上而下**，而不是一上来就盯 GPU 利用率。
@@ -296,6 +348,107 @@ CPU 内存        ~几十 GB/s     经 PCIe，慢一个数量级
 | Nsight Systems | 时间花哪、为何有空洞 | 端到端时序、CPU/通信瓶颈 | 阶段↔资源↔kernel 关系 |
 | Nsight Compute | 单 kernel 为何慢 | 锁定目标后精修 kernel | kernel 微观层 |
 
+### 10.1 面向专家系统的最小事件模型（补充）
+
+工具回答的是“怎么看”，专家系统还需要“看什么”。如果采集层没有把训练 step、推理请求和 GPU trace 对齐，后面规则再复杂也只能做模糊猜测。建议至少建立下面三类事件。
+
+**训练 step 事件**：
+
+```text
+step_id
+rank_id / node_id / gpu_id
+data_start_ts / data_end_ts
+forward_start_ts / forward_end_ts
+backward_start_ts / backward_end_ts
+comm_start_ts / comm_end_ts
+optimizer_start_ts / optimizer_end_ts
+loss / grad_norm / lr
+allocated_memory / reserved_memory / peak_memory
+tokens_per_step / step_time / tokens_per_second
+```
+
+这些字段能回答：step 慢在数据、前向、反向、通信还是优化器；OOM 峰值发生在哪段；straggler 是哪个 rank；loss 异常是否和性能异常同一时刻发生。
+
+**推理请求事件**：
+
+```text
+request_id
+request_received_ts
+admitted_ts
+prefill_start_ts / prefill_end_ts
+first_token_sent_ts
+decode_step_ts[]
+finished_ts
+prompt_tokens / output_tokens / max_tokens
+kv_blocks_allocated / kv_blocks_freed
+prefix_cache_hit_tokens
+preempted / swapped / recomputed_tokens
+```
+
+这些字段能回答：TTFT 高是 queue 还是 prefill；TPOT 高是否发生在 decode；KV 容量是否限制 admission；prefix cache 有没有实际省掉 prefill；请求结束后 KV 是否正确释放。
+
+**GPU / kernel 事件**：
+
+```text
+kernel_name
+stream_id
+kernel_start_ts / kernel_end_ts
+operator_name / record_function tag
+sm_util / tensor_core_util
+hbm_read_bytes / hbm_write_bytes / hbm_bandwidth
+dram_throughput / l2_hit_rate / occupancy
+memcpy_h2d / memcpy_d2h
+nccl_op_type / nccl_bytes / nccl_duration
+clock / power / temperature / ecc / xid
+```
+
+这些字段能回答：某阶段慢的物理原因是算力、带宽、通信、CPU launch gap、同步点还是硬件健康问题。
+
+事件模型的关键不是字段越多越好，而是**能 join**：
+
+```text
+request_id / step_id
+  → 阶段事件
+  → operator tag
+  → kernel 时间线
+  → GPU 资源计数器
+  → 诊断规则
+```
+
+没有这个关联，专家系统只能做“看板级告警”；有了这个关联，才能做“阶段级归因”和“规则级建议”。
+
+### 10.2 工具使用顺序：从服务现象到 kernel 证据（补充）
+
+一个务实的工具链顺序：
+
+```text
+1. 先看服务/训练指标
+   推理：TTFT、TPOT、queue time、KV usage、tokens/s、p99
+   训练：loss、step time、tokens/s、MFU、grad norm、OOM、rank time
+
+2. 再看阶段拆分
+   推理：queue / prefill / decode / KV allocation / streaming
+   训练：data / forward / backward / communication / optimizer
+
+3. 再看资源指标
+   SM、Tensor Core、HBM、显存容量、CPU、PCIe/NVLink/RDMA、温度/频率
+
+4. 最后看 kernel
+   用 nsys 找时间线问题，用 ncu 解释单 kernel 为什么慢
+```
+
+对应到工具：
+
+```text
+线上持续监控：vLLM/SGLang metrics + DCGM + Prometheus/Grafana
+阶段归因：框架内 record_function / engine event tracing
+时间线分析：Nsight Systems / PyTorch Profiler timeline
+kernel 解释：Nsight Compute / roofline
+长期规则：专家系统把以上信号汇总成状态机 + 因果规则
+```
+
+原则很简单：**先证明问题属于哪个阶段，再证明这个阶段受哪个资源限制，最后才证明哪个 kernel 或配置造成资源限制**。跳过阶段归因直接看 ncu，通常会花大量时间优化一个不是主瓶颈的 kernel。
+
 ## 11. 排障方法论 + 场景 Playbook
 
 **核心方法论（务必内化的标准顺序）**：
@@ -345,6 +498,80 @@ CPU 内存        ~几十 GB/s     经 PCIe，慢一个数量级
 - **可能根因**：batch/序列过大导致激活爆（前向段显存峰值）；优化器状态没切分（未用 ZeRO/FSDP）；碎片化；某个算子临时分配过大；显存泄漏（每 step 递增）。
 - **验证手段**：torch profiler / memory snapshot 看显存构成与峰值时刻；开梯度检查点减激活；上 ZeRO/FSDP 切优化器状态；观察显存是否随 step 单调上涨（泄漏信号）。
 
+### 11.1 训练/推理统一诊断矩阵（补充）
+
+下面这张表把“现象→阶段→资源→验证→动作”压成统一格式，可以直接作为专家系统规则库的骨架。
+
+| 现象 | 优先归因阶段 | 优先怀疑资源 | 验证指标 | 常见动作 |
+|---|---|---|---|---|
+| 训练 step time 整体变长 | forward/backward/comm/optimizer | compute / network / HBM | 阶段耗时拆分、MFU、NCCL 占比、HBM 带宽 | 先找占比最高阶段，再决定 kernel、通信或优化器方向 |
+| 训练 step time 周期性尖峰 | checkpoint / data loading | storage / CPU / IO | checkpoint 时间点、DataLoader time、磁盘/网络 IO | 异步 checkpoint、数据预取、打包小文件 |
+| 训练多 rank 同步等待 | communication | network / straggler GPU | rank step time、NCCL duration、clock/temp、RDMA error | 查慢 rank、网络链路、通信拓扑、降频卡 |
+| 训练 OOM | forward activation / optimizer | memory capacity | peak memory 时刻、activation size、optimizer state、reserved vs allocated | gradient checkpointing、ZeRO/FSDP、减 batch/seq、处理碎片 |
+| loss spike 同时 grad norm 暴涨 | training stability | numerical / data | loss、grad norm、lr、overflow、异常 batch | 降 LR、clip grad、查脏数据、查 fp16 overflow |
+| TTFT 高且 queue 高 | inference waiting/admission | KV capacity / scheduler | waiting requests、KV usage、free blocks、preemption | 扩 KV、限并发、缩 max len、优化 admission |
+| TTFT 高但 queue 正常 | prefill | compute / prefix cache | prompt length、prefill time、cache hit、SM/TC 利用 | prefix cache、chunked prefill、限制长 prompt |
+| TPOT 高 | decode | HBM bandwidth / batch | HBM 带宽、active seq_len、decode batch size、ITL | 增大有效 batch、优化 decode kernel、限制上下文、KV quant |
+| tokens/s 低但 GPU util 高 | decode / padding / inefficient kernel | HBM / low arithmetic intensity | MFU、roofline、padding ratio、TC util | continuous batching、减少 padding、shape 对齐、kernel 融合 |
+| GPU util 低但 waiting 高 | scheduler / CPU / KV admission | CPU / memory capacity | CPU busy、kernel gap、waiting、KV free blocks | 优化调度、CUDA Graph、提高 admission、扩 KV |
+| p99 延迟尖刺 | long-tail request / preemption / straggler | KV / scheduler / worker | prompt/output 分布、preemption、worker latency | 长短请求隔离、长度感知调度、减少抢占 |
+| HBM 带宽高但 SM 低 | memory-bound kernel | HBM bandwidth | roofline、dram throughput、stall reason | 减少 bytes、fusion、FlashAttention、增大 batch |
+| TC util 低但应是 GEMM | matmul shape/dtype | Tensor Core | dtype、shape 对齐、padding、kernel name | bf16/fp16/fp8、调整维度、选择合适 kernel |
+
+这张表的用法不是机械匹配，而是确定排查优先级：先看最能解释现象的阶段，再用验证指标确认。专家系统里应该给出“置信度”和“下一步采集建议”，而不是只输出单一根因。
+
+### 11.2 专家系统规则设计原则（补充）
+
+做 LLM/GPU 可观测专家系统时，规则要避免三类常见问题。
+
+**问题一：单指标误判**。
+
+```text
+错误规则：GPU utilization > 90% → GPU 算力瓶颈
+问题：memory-bound kernel 也能让 utilization 很高。
+更好规则：GPU utilization > 90% + MFU 低 + HBM bandwidth 高 + roofline 落在 memory-bound → 访存瓶颈。
+```
+
+**问题二：没有阶段上下文**。
+
+```text
+错误规则：HBM bandwidth 高 → 异常
+问题：decode 阶段 HBM 高可能是正常瓶颈；prefill 阶段 HBM 高则可能是 attention/IO 问题。
+更好规则：先标注阶段。decode HBM 高 → 看 TPOT 和 batch；prefill HBM 高 → 看 FlashAttention、seq_len、attention kernel。
+```
+
+**问题三：只有结论，没有验证路径**。
+
+```text
+错误输出：可能是 CPU 瓶颈。
+更好输出：疑似 CPU launch/scheduler 瓶颈；证据是 GPU timeline 存在周期性 gap、CPU scheduler 线程忙、kernel launch interval 增大；建议采集 Python profile 或启用 CUDA Graph 对比。
+```
+
+推荐规则结构：
+
+```text
+Rule {
+  symptom:       用户/服务/训练现象
+  scope:         训练 or 推理，单卡 or 多卡，单请求 or serving
+  stage:         queue/prefill/decode/data/forward/backward/comm/optimizer
+  conditions:    多个指标的组合条件
+  confidence:    high/medium/low，取决于证据是否闭环
+  explanation:   因果解释，说明为什么这些指标支持该结论
+  verify_next:   下一步建议采集或查看的证据
+  actions:       可执行优化方向
+}
+```
+
+一个高质量专家系统的输出应该长这样：
+
+```text
+诊断：TPOT 升高主要来自 decode memory-bound，而不是算力不足。
+证据：TTFT 正常；decode 阶段 HBM bandwidth 接近峰值；SM/TC 利用率低；active seq_len p95 从 4K 上升到 16K；queue time 未升高。
+建议：检查长上下文请求占比，限制 max_model_len 或做队列隔离；评估 KV quant；提高有效 decode batch；确认 decode attention kernel 是否为优化版本。
+```
+
+这类输出才真正接近 msight/nsight expert system 的价值：把底层计数器翻译成阶段化、可验证、可执行的工程判断。
+
 ## 12. 层级追踪图：任何现象都能落到某一层
 
 建立"从业务目标一路到 GPU/kernel/通信"的心智，是这份文档的最终目的。
@@ -383,6 +610,82 @@ CPU 内存        ~几十 GB/s     经 PCIe，慢一个数量级
 ```
 
 拿到任何现象，就沿着这两张图自上而下走：先问"卡在哪个编号"，再问"那一层的哪个指标异常"，最后下钻验证。
+
+### 12.1 从 Nsight/msight timeline 到 LLM 阶段标签（补充）
+
+做专家系统时，最关键的一步是把原始 timeline 自动标注成 LLM 语义阶段。没有阶段标签，kernel 只是零散事件；有了阶段标签，kernel 才能变成可解释的因果链。
+
+**训练 timeline 的阶段识别**：
+
+```text
+Data loading / H2D
+  特征：GPU 空洞在 step 开头，CPU DataLoader/IO 忙，可能有 memcpy H2D。
+
+Forward
+  特征：GEMM、attention、norm、embedding/lm_head 等 kernel 前向出现；
+       显存随激活保存逐步上升。
+
+Backward
+  特征：kernel 顺序大致反向出现，梯度相关 kernel 增多；
+       激活显存逐步释放。
+
+Communication
+  特征：NCCL all-reduce / reduce-scatter / all-gather；
+       rank 等待和 collective 长尾明显。
+
+Optimizer
+  特征：AdamW/multi-tensor apply 类 kernel；
+       读写参数、梯度、m/v，常偏 memory-bound。
+```
+
+**推理 timeline 的阶段识别**：
+
+```text
+Queue / admission
+  特征：请求已到达但 GPU 没 kernel；waiting 增长；scheduler CPU 逻辑忙。
+
+Prefill
+  特征：较大的 attention/GEMM kernel 组；耗时随 prompt tokens 增长；
+       KV usage 阶跃上升。
+
+Decode
+  特征：小 kernel 组按 token 循环重复；Q 长度=1；
+       HBM 带宽压力明显，SM/TC 可能不高。
+
+Sampling / postprocess
+  特征：CPU 或小 GPU kernel；top-k/top-p、detokenize、streaming；
+       通常不是主耗时，但可能造成小 gap。
+
+KV management
+  特征：block allocation/free、preemption、swap/recompute；
+       和 queue time、p99 延迟强相关。
+```
+
+阶段标注可以从三类信号来：
+
+```text
+显式标注：record_function、NVTX range、engine event trace
+模式识别：kernel name、NCCL op、memcpy、重复 decode loop
+指标对齐：queue time、prefill/decode latency、KV usage、rank step time
+```
+
+建议在代码里主动加 NVTX/record_function 标签，而不是完全依赖 kernel 名称猜测：
+
+```text
+train/data
+train/forward
+train/backward
+train/communication
+train/optimizer
+infer/admission
+infer/prefill
+infer/decode
+infer/sampling
+infer/kv_alloc
+infer/kv_free
+```
+
+这样 msight/nsight 的专家系统可以先根据 range 建立阶段边界，再在阶段内做 roofline、通信、CPU gap、显存峰值等规则判断。阶段标签是把“性能工具”升级成“LLM 性能专家系统”的分水岭。
 
 ## 13. 常见误区表
 
@@ -426,6 +729,19 @@ CPU 内存        ~几十 GB/s     经 PCIe，慢一个数量级
 21. torch.profiler、Nsight Systems、Nsight Compute 三者分别回答什么问题、看哪一层？（§10）
 22. "GPU 利用率低但请求排队"最可能的瓶颈层是哪里？怎么验证？（Playbook 4）
 
+补充题（面向 msight/nsight 专家系统）：
+
+23. 为什么专家系统规则不能只依赖 GPU utilization？请给出至少三个误判场景。
+24. 设计一条“decode memory-bound”的规则，写出触发条件、归因阶段、验证指标和建议动作。
+25. 设计一条“训练 straggler”的规则，写出如何定位慢 rank，以及如何区分降频、网络和数据倾斜。
+26. 如果 TTFT 高、TPOT 正常、KV usage 贴顶，你如何判断是 queue/admission 问题还是 prefill 计算问题？
+27. 如果训练 step time 抖动，但 loss 和 grad norm 正常，你会优先查哪些性能链路？
+28. 什么是“阶段标签”？为什么没有阶段标签时，kernel timeline 很难直接产生高质量诊断？
+29. 训练和推理的 timeline 结构有什么本质不同？为什么训练更周期性、推理更请求驱动？
+30. 如果 nsys 显示 GPU timeline 有周期性 gap，你如何判断是 CPU launch、同步点、DataLoader 还是 scheduler 问题？
+31. 如果 ncu 显示某 attention kernel memory-bound，你如何判断这是否值得优化，而不是被其他阶段掩盖？
+32. 请把一个专家系统输出写完整：诊断结论、证据、置信度、下一步验证、建议动作。
+
 ## 15. 完成标准
 
 学完这份文档，你应当能够：
@@ -439,4 +755,143 @@ CPU 内存        ~几十 GB/s     经 PCIe，慢一个数量级
 - **独立跑 playbook**：对六个典型场景，能独立完成"现象→逐层推理→根因→验证"的排障闭环。
 - **落到硅片**：不满足于"利用率高"，能追问"算子真正跑在显卡上的效率"，这正是岗位核心能力。
 
+面向你的专家系统背景，还应额外做到：
+
+- **建立事件模型**：能说清训练 step、推理请求、GPU kernel 三类事件分别需要哪些字段，为什么这些字段能支撑归因。
+- **写出阶段标签**：能为训练标注 data/forward/backward/communication/optimizer，为推理标注 queue/prefill/decode/sampling/KV management。
+- **设计规则模板**：任意规则都能写出 symptom、scope、stage、conditions、confidence、explanation、verify_next、actions。
+- **避免单指标误判**：看到 GPU utilization、HBM bandwidth、occupancy、SM utilization 任一指标，都知道必须结合阶段和其他指标解释。
+- **统一训练和推理诊断**：能把训练 step 诊断与推理请求生命周期诊断放进同一套“现象→阶段→资源→kernel→动作”的框架。
+- **输出可执行结论**：专家系统结论不止是“可能慢”，而是能给出证据链、置信度、下一步验证和优化方向。
+
 参考：[大模型训练流程.md](./大模型训练流程.md) ｜ [大模型推理流程.md](./大模型推理流程.md)
+
+## 16. 面向专家系统的可观测规则草案（补充）
+
+本节把前面的指标、roofline、工具和 playbook 转成更接近 msight/nsight expert system 的规则骨架。实际落地时，规则需要结合你们平台的指标名、采样窗口和阈值校准。
+
+### 16.1 训练规则
+
+```text
+规则：训练 step time 上升，且 NCCL 占比同步上升
+归因：communication 瓶颈
+证据：comm_time / step_time 上升；NCCL all-reduce 或 reduce-scatter 耗时增加；SM 利用率在通信段下降；多个 rank 等待 collective 完成。
+验证：检查 rank 间 step time 分布、NCCL op size、NVLink/RDMA 带宽、RDMA error、是否存在慢 rank。
+动作：优化通信拓扑，调整 DP/TP/FSDP 切分，启用通信计算重叠，排查网络或慢卡。
+```
+
+```text
+规则：训练 step time 抖动，某个 rank 总是落后
+归因：rank straggler
+证据：同一 step 内慢 rank 的 forward/backward/comm 时间均偏长或某一段明显偏长；其他 rank 等待。
+验证：查看该 rank 的 clock、temperature、power、ECC/Xid、data loading time、样本长度分布。
+动作：隔离坏卡/降频卡，均衡数据，检查节点网络，必要时重启或迁移 rank。
+```
+
+```text
+规则：训练 OOM 发生在 forward 后段，且 peak memory 随 batch×seq 增长
+归因：activation 显存过高
+证据：显存曲线在 forward 逐层爬升，backward 释放；参数/优化器状态相对固定；增大 seq_len 后峰值明显上升。
+验证：memory snapshot、activation checkpointing 对比实验、batch/seq scaling。
+动作：开启 gradient checkpointing，减小 micro batch 或 seq_len，使用 Flash Attention，调整并行策略。
+```
+
+```text
+规则：loss spike 与 grad norm 暴涨同时出现，但 step time 无明显异常
+归因：训练数值/数据问题优先，不是性能瓶颈
+证据：loss、grad norm、overflow/NaN 指标异常；GPU 指标无同步异常。
+验证：检查 LR schedule、异常 batch、fp16 loss scaling、数据样本。
+动作：降学习率、梯度裁剪、过滤脏数据、改 bf16 或调整 loss scaling。
+```
+
+### 16.2 推理规则
+
+```text
+规则：TTFT 高，queue time 高，GPU 利用率不高
+归因：admission/KV 容量瓶颈，而非 GPU 算力瓶颈
+证据：waiting requests 增加；KV usage 贴顶；free blocks 低；GPU timeline 没有对应 prefill kernel。
+验证：KV block 分配日志、max_num_seqs、max_model_len、preemption/recompute。
+动作：增加 KV 空间、降低并发上限、缩短上下文、隔离长请求、优化 admission。
+```
+
+```text
+规则：TTFT 高，queue time 正常，prefill time 与 prompt length 强相关
+归因：prefill compute-bound
+证据：prefill kernel 占 TTFT 大头；SM/TC 利用较高；prompt token p95/p99 增大；prefix cache hit 低。
+验证：按 prompt length 分桶统计 TTFT，检查 prefix cache 命中和 FlashAttention kernel。
+动作：启用 prefix cache、chunked prefill，限制超长 prompt，优化 prefill batch tokens。
+```
+
+```text
+规则：TPOT 高，HBM 带宽高，SM/TC 利用低
+归因：decode memory-bound
+证据：decode 阶段 Q 长度=1，小 kernel 循环；HBM 接近瓶颈；active seq_len 高；TTFT/queue 正常。
+验证：seq_len 分布、decode batch size、KV bytes/token、decode attention kernel 类型。
+动作：提高有效 batching、限制长上下文、KV quant、优化 decode kernel、考虑 PD 分离。
+```
+
+```text
+规则：p99 TPOT 尖刺与 prefill 大 kernel 重叠
+归因：长 prefill 干扰 decode
+证据：ITL 尖刺时 timeline 出现长 prefill；decode 请求等待；chunked prefill 未开启或 chunk 太大。
+验证：prefill/decode 调度时间线、chunked prefill 配置、请求长度分布。
+动作：开启/调小 chunked prefill，提升 decode 优先级，长短请求隔离，考虑 PD 分离。
+```
+
+### 16.3 GPU/kernel 规则
+
+```text
+规则：GPU utilization 高，但 MFU 低，HBM bandwidth 高
+归因：memory-bound 工作负载
+证据：GPU 长时间有 kernel；MFU 低；dram throughput 高；ncu roofline 落在斜线段。
+验证：定位对应阶段是 decode、attention、optimizer 还是 elementwise；检查 bytes/FLOPs。
+动作：减少 HBM 读写、kernel fusion、FlashAttention、增大 batch、改善数据布局。
+```
+
+```text
+规则：Tensor Core utilization 低，但热点算子应为 GEMM
+归因：dtype/shape/kernel 选择问题
+证据：matmul kernel TC 利用低；dtype 非 fp16/bf16/fp8；维度未对齐；存在 padding 浪费或 fallback kernel。
+验证：检查模型 dtype、矩阵 M/N/K、kernel name、padding ratio。
+动作：启用混合精度，调整 batch/hidden/head 维度对齐，选择优化 kernel 或编译路径。
+```
+
+```text
+规则：GPU timeline 周期性空洞，CPU 线程繁忙
+归因：CPU launch/scheduler/data pipeline 瓶颈
+证据：kernel 间 gap 增大；CPU 调度、tokenizer、DataLoader 或 Python 线程忙；SM 空闲。
+验证：torch profiler CPU time、nsys CPU thread timeline、是否存在 `.item()`/同步点、CUDA Graph 是否启用。
+动作：减少同步，启用 CUDA Graph，优化 tokenizer/DataLoader，移动采样或调度热点。
+```
+
+```text
+规则：clock 降低且 temperature/power 异常，性能同步下降
+归因：thermal/power throttling 或硬件健康问题
+证据：GPU clock 下降；temperature 接近阈值或 power cap；step time/TPOT 同步变差。
+验证：DCGM 时序、风扇/散热、节点位置、ECC/Xid。
+动作：硬件运维排查，降载或迁移任务，隔离问题卡。
+```
+
+### 16.4 规则输出格式建议
+
+推荐专家系统输出固定包含五段：
+
+```text
+结论：最可能的瓶颈阶段和资源类型。
+证据：列出支持该结论的指标组合，而不是单个指标。
+置信度：高/中/低，并说明缺失哪些证据会降低置信度。
+下一步验证：建议用户继续看哪个 trace、指标或分桶统计。
+建议动作：给出工程上可执行的调参、调度、kernel、系统或硬件处理方向。
+```
+
+示例：
+
+```text
+结论：当前 TPOT 上升更可能来自 decode memory-bound，而不是 GPU 算力不足。
+证据：TTFT 和 queue time 正常；decode 阶段 HBM 带宽接近峰值；SM/TC 利用率较低；active seq_len p95 上升；KV usage 高但未触发 preemption。
+置信度：高。
+下一步验证：按 seq_len 分桶统计 TPOT，并检查 decode attention kernel 是否为优化实现。
+建议动作：限制超长上下文或做长短请求隔离；提高有效 decode batch；评估 KV quant；必要时采用 PD 分离。
+```
+
+这类输出比“GPU 利用率异常”更有价值，因为它把现象、阶段、资源、证据和动作闭环了。

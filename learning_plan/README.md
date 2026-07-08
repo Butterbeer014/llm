@@ -13,7 +13,7 @@
 
 综合复习（按训练 / 推理 / 可观测三条主线重构，重点讲原理和意义）：
 
-- [大模型训练流程.md](./大模型训练流程.md) —— 从一批文本到一次参数更新：Linear/FFN、attention、Flash Attention、autograd、优化器与训练显存
+- [大模型训练流程.md](./大模型训练流程.md) —— 面向 GPU 可观测/msight 背景，从一批文本到一次参数更新：训练 loop、Transformer、Flash Attention、显存、trace 映射
 - [大模型推理流程.md](./大模型推理流程.md) —— 从 prompt 到流式输出：prefill/decode、KV cache、Flash/PagedAttention、serving 与调度
 - [大模型可观测与GPU可观测.md](./大模型可观测与GPU可观测.md) —— 把现象落到层级：GPU 架构、roofline、指标因果链、排障 playbook
 
