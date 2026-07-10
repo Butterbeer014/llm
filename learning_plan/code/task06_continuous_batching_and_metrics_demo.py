@@ -4,10 +4,10 @@ from typing import Optional
 
 
 @dataclass
-class Request:
-    req_id: str
-    prompt_len: int
-    target_new_tokens: int
+class Request:#请求
+    req_id: str #请求id
+    prompt_len: int #提示符长度
+    target_new_tokens: int #目标新token数量
     arrival_time: int
     admitted_time: Optional[int] = None
     prefill_start_time: Optional[int] = None

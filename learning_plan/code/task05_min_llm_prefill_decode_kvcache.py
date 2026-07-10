@@ -289,8 +289,8 @@ max_seq_len = 16
 max_new_tokens = 4
 
 model = TinyKVDecoderOnlyLM(
-    vocab_size=vocab_size,
-    hidden_size=hidden_size,
+    vocab_size=vocab_size, #vocab_size简称V
+    hidden_size=hidden_size, #hidden_size简称H
     num_heads=num_heads,
     mlp_size=mlp_size,
     max_seq_len=max_seq_len,

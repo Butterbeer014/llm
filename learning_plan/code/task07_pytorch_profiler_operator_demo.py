@@ -16,15 +16,15 @@ if torch.cuda.is_available():
 
 torch.manual_seed(0)
 
-x = torch.randn(64, 32, device=device)
-y = torch.randn(64, 8, device=device)
+x = torch.randn(64, 32, device=device) #初始化一个输入张量x，形状为64x32
+y = torch.randn(64, 8, device=device) #初始化一个目标张量y，形状为64x8
 
 # 一个最小两层 MLP，足够产生 matmul、激活、反向传播、优化器更新等常见算子。
 model = torch.nn.Sequential(
     torch.nn.Linear(32, 64),
-    torch.nn.ReLU(),
+    torch.nn.ReLU(),#ReLU激活函数
     torch.nn.Linear(64, 8),
-).to(device)
+).to(device) #将模型移动到指定设备上
 
 loss_fn = torch.nn.MSELoss()
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)

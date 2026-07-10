@@ -16,6 +16,7 @@
 - [大模型训练流程.md](./大模型训练流程.md) —— 面向 GPU 可观测/msight 背景，从一批文本到一次参数更新：训练 loop、Transformer、Flash Attention、显存、trace 映射
 - [大模型推理流程.md](./大模型推理流程.md) —— 从 prompt 到流式输出：prefill/decode、KV cache、Flash/PagedAttention、serving 与调度
 - [大模型可观测与GPU可观测.md](./大模型可观测与GPU可观测.md) —— 把现象落到层级：GPU 架构、roofline、指标因果链、排障 playbook
+- [HTA可观测链路与开发者视角.md](./HTA可观测链路与开发者视角.md) —— 站在 HTA 开发者视角：从 CUPTI/Kineto 到 Chrome Trace JSON 到分析输出的完整数据链路、trace 字段、correlation id、每个分析功能的底层算法
 
 更全局的系统视角与旧版综合笔记：
 
